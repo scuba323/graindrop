@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Graindrop — Scruple (℈) Faucet</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="symbol" aria-hidden="true" style="display:inline-flex;align-items:center;justify-content:center;">
+          <svg width="40" height="44" viewBox="0 0 40 44" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M20 2C20 2 5 18.5 5 28.5C5 36.5 11.7 42 20 42C28.3 42 35 36.5 35 28.5C35 18.5 20 2 20 2Z" fill="rgba(56, 189, 248, 0.14)" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/>
+            <text x="20" y="32" text-anchor="middle" fill="currentColor" font-size="18" font-weight="700" font-family="serif">℈</text>
+          </svg>
+        </span>
+        <div>
+          <h1>Graindrop</h1>
+          <p class="subtitle">Post-quantum SQIsign &amp; RandomX UTXO dispenser</p>
+        </div>
+      </div>
+      <div class="badges">
+        <span id="network-badge" class="badge badge-network">...</span>
+        <span id="node-badge" class="badge badge-offline">checking node...</span>
+      </div>
+    </header>
+
+    <section class="stats-grid" aria-label="Faucet Status">
+      <div class="stat-card">
+        <div class="stat-label">Faucet Balance</div>
+        <div id="stat-balance" class="stat-value">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Drip Amount</div>
+        <div id="stat-drip" class="stat-value">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Tip Height</div>
+        <div id="stat-height" class="stat-value">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Cooldown</div>
+        <div id="stat-cooldown" class="stat-value">—</div>
+      </div>
+    </section>
+
+    <section class="card claim-card">
+      <form id="drip-form" novalidate>
+        <div class="label-row">
+          <label for="address-input" class="input-label">
+            Recipient Scruple Address
+            <span id="address-kind" class="kind-pill hidden"></span>
+          </label>
+          <button id="wallet-btn" type="button" class="ghost-btn hidden">Use window.scruple</button>
+        </div>
+        <div class="input-row">
+          <input
+            id="address-input"
+            type="text"
+            placeholder="txsl1p... or txsl1z..."
+            autocomplete="off"
+            spellcheck="false"
+            required
+          />
+          <button id="claim-btn" type="submit" disabled>Claim ℈</button>
+        </div>
+        <p id="address-hint" class="hint">Enter a valid Bech32m or legacy Scruple address.</p>
+      </form>
+
+      <div id="status-banner" class="banner hidden" role="status"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <h2>Recent Drips</h2>
+        <button id="refresh-btn" type="button" class="ghost-btn">Refresh</button>
+      </div>
+      <div id="drips-empty" class="empty-state">No drips recorded yet.</div>
+      <div class="table-wrap">
+        <table id="drips-table" class="hidden">
+          <thead>
+            <tr>
+              <th>Address</th>
+              <th>Type</th>
+              <th>Amount</th>
+              <th>TxID</th>
+              <th>Time</th>
+            </tr>
+          </thead>
+          <tbody id="drips-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

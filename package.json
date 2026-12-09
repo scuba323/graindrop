@@ -1,0 +1,13 @@
+{
+  "name": "graindrop",
+  "version": "0.1.0",
+  "description": "Zero-dependency Scruple (XSL / ℈) faucet with Bech32m validation, Hashcash PoW anti-spam, and scruple CLI integration",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dry-run": "DRY_RUN=true node server.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
