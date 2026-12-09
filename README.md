@@ -21,6 +21,6 @@ A zero-dependency Node.js faucet for Scruple (`XSL` / `℈`) with strict Bech32m
 ## Features
 
 - **Bech32m & Legacy Validation:** Full BIP-350 checksum verification and network HRP enforcement (`xsl` / `txsl` / `dxsl`) on both client and server.
-- **Anti-Spam PoW:** Short-lived HMAC-signed SHA-256 Hashcash challenges (`POW_DIFFICULTY=16` by default, solved in ~50ms in the browser).
+- **Anti-Spam PoW:** Short-lived HMAC-signed SHA-256 Hashcash challenges (`POW_DIFFICULTY=20` by default, solved in ~1s in the browser).
 - **Serialized UTXO Mutex:** Outgoing `scruple send` calls are queued sequentially so concurrent claims never contend on wallet locks or UTXOs.
 - **Persistent Cooldowns:** Address/IP cooldowns and recent drips persist in `faucet-state.json`.

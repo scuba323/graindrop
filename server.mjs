@@ -40,11 +40,14 @@ const config = {
   scruplePassphrase: process.env.SCRUPLE_PASSPHRASE || '',
   dripAmountXsl: process.env.DRIP_AMOUNT_XSL || '1.0',
   cooldownSeconds: Number(process.env.COOLDOWN_SECONDS || 3600),
-  powDifficulty: Math.max(0, Math.min(24, Number(process.env.POW_DIFFICULTY ?? 16))),
+  powDifficulty: Math.max(0, Math.min(24, Number(process.env.POW_DIFFICULTY ?? 20))),
   challengeSecret: process.env.CHALLENGE_SECRET || crypto.randomBytes(32).toString('hex'),
   trustProxy: process.env.TRUST_PROXY === 'true',
   explorerUrl: process.env.EXPLORER_URL || '',
   dryRun: process.env.DRY_RUN === 'true',
+  maxDripsPerHour: Number(process.env.MAX_DRIPS_PER_HOUR || 30),
+  maxDripsPerDay: Number(process.env.MAX_DRIPS_PER_DAY || 200),
+  maxQueue: Number(process.env.MAX_QUEUE || 5),
 };
 
 const cli = new ScrupleCli(config);
@@ -58,12 +61,13 @@ function loadState() {
         addressCooldowns: data.addressCooldowns || {},
         ipCooldowns: data.ipCooldowns || {},
         recentDrips: Array.isArray(data.recentDrips) ? data.recentDrips : [],
+        dripLog: Array.isArray(data.dripLog) ? data.dripLog : [],
       };
     }
   } catch {
     // Ignore corrupt state file and start fresh
   }
-  return { addressCooldowns: {}, ipCooldowns: {}, recentDrips: [] };
+  return { addressCooldowns: {}, ipCooldowns: {}, recentDrips: [], dripLog: [] };
 }
 
 const state = loadState();
@@ -78,6 +82,7 @@ function saveState() {
   for (const [k, ts] of Object.entries(state.ipCooldowns)) {
     if (ts < cutoff) delete state.ipCooldowns[k];
   }
+  state.dripLog = state.dripLog.filter((ts) => ts > now - 86_400_000);
   const tmp = `${STATE_PATH}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, STATE_PATH);
@@ -161,14 +166,31 @@ async function getFaucetStatus(force = false) {
 }
 
 function getClientIp(req) {
+  let ip = req.socket.remoteAddress || 'unknown';
   if (config.trustProxy) {
+    // Use the right-most entry: the one appended by our own reverse proxy.
+    // Left-most entries are client-controlled and trivially spoofable.
     const xff = req.headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim()) {
-      return xff.split(',')[0].trim();
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length) ip = parts[parts.length - 1];
     }
   }
-  return req.socket.remoteAddress || 'unknown';
+  return ipRateKey(ip);
 }
+
+// Group IPv6 clients by /64 so address rotation within a prefix doesn't bypass cooldowns.
+function ipRateKey(ip) {
+  if (ip.startsWith('::ffff:')) return ip.slice(7);
+  if (!ip.includes(':')) return ip;
+  let [head, tail = ''] = ip.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail ? tail.split(':') : [];
+  const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return `${full.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
+}
+
+let pendingSends = 0;
 
 function readJsonBody(req, maxBytes = 16_384) {
   return new Promise((resolve, reject) => {
@@ -225,10 +247,9 @@ function serveStatic(res, filePath) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  const pathname = url.pathname;
-
   try {
+    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+
     if (req.method === 'GET' && pathname === '/api/status') {
       const status = await getFaucetStatus();
       return sendJson(res, 200, status);
@@ -277,10 +298,34 @@ const server = http.createServer(async (req, res) => {
         });
       }
 
-      const result = await cli.sendDrip(check.normalized, config.dripAmountXsl);
+      const lastHour = state.dripLog.filter((ts) => ts > now - 3_600_000).length;
+      const lastDay = state.dripLog.filter((ts) => ts > now - 86_400_000).length;
+      if (lastHour >= config.maxDripsPerHour || lastDay >= config.maxDripsPerDay) {
+        return sendJson(res, 429, { ok: false, error: 'Faucet budget exhausted for now. Try again later.' });
+      }
+      if (pendingSends >= config.maxQueue) {
+        return sendJson(res, 503, { ok: false, error: 'Faucet busy. Try again shortly.' });
+      }
 
+      // Reserve cooldowns and budget synchronously BEFORE awaiting the send, so concurrent
+      // requests can't all pass the check. They are intentionally kept even if the send
+      // fails: a timeout or unparsable output may still have broadcast a transaction.
       state.addressCooldowns[addrKey] = now;
       state.ipCooldowns[ipKey] = now;
+      state.dripLog.push(now);
+      saveState();
+
+      let result;
+      pendingSends++;
+      try {
+        result = await cli.sendDrip(check.normalized, config.dripAmountXsl);
+      } catch (err) {
+        console.error('[faucet] send failed', err);
+        return sendJson(res, 502, { ok: false, error: 'Send failed. Please try again after the cooldown.' });
+      } finally {
+        pendingSends--;
+      }
+
       state.recentDrips.unshift({
         txid: result.txid,
         address: check.normalized,
@@ -319,7 +364,8 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 405, { ok: false, error: 'Method not allowed' });
   } catch (err) {
     console.error('[faucet]', err);
-    sendJson(res, 500, { ok: false, error: err.message || 'Internal server error' });
+    const clientError = /^(Request body too large|Invalid JSON body)$/.test(err?.message) ? err.message : 'Internal server error';
+    sendJson(res, 500, { ok: false, error: clientError });
   }
 });
 
