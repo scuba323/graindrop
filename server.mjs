@@ -1,14 +1,25 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
+import { pipeline } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { validateScrupleAddress } from './lib/bech32m.mjs';
 import { ScrupleCli } from './lib/scruple-cli.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PUBLIC_DIR = path.join(__dirname, 'public');
-const STATE_PATH = path.join(__dirname, 'faucet-state.json');
+const PUBLIC_DIR = fs.realpathSync(path.join(__dirname, 'public'));
+const BECH32M_FILE = fs.realpathSync(path.join(__dirname, 'lib', 'bech32m.mjs'));
+
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+
+const HTML_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 function loadDotEnv(envPath) {
   if (!fs.existsSync(envPath)) return;
@@ -48,9 +59,24 @@ const config = {
   maxDripsPerHour: Number(process.env.MAX_DRIPS_PER_HOUR || 30),
   maxDripsPerDay: Number(process.env.MAX_DRIPS_PER_DAY || 200),
   maxQueue: Number(process.env.MAX_QUEUE || 5),
+  statePath: process.env.STATE_PATH || path.join(__dirname, 'faucet-state.json'),
 };
 
+const STATE_PATH = config.statePath;
+
 const cli = new ScrupleCli(config);
+
+function toNullTimestampMap(raw) {
+  const map = Object.create(null);
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        map[k] = v;
+      }
+    }
+  }
+  return map;
+}
 
 // Persistent state for cooldowns and recent drips
 function loadState() {
@@ -58,16 +84,23 @@ function loadState() {
     if (fs.existsSync(STATE_PATH)) {
       const data = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
       return {
-        addressCooldowns: data.addressCooldowns || {},
-        ipCooldowns: data.ipCooldowns || {},
+        addressCooldowns: toNullTimestampMap(data.addressCooldowns),
+        ipCooldowns: toNullTimestampMap(data.ipCooldowns),
         recentDrips: Array.isArray(data.recentDrips) ? data.recentDrips : [],
-        dripLog: Array.isArray(data.dripLog) ? data.dripLog : [],
+        dripLog: Array.isArray(data.dripLog)
+          ? data.dripLog.filter((ts) => typeof ts === 'number' && Number.isFinite(ts))
+          : [],
       };
     }
   } catch {
     // Ignore corrupt state file and start fresh
   }
-  return { addressCooldowns: {}, ipCooldowns: {}, recentDrips: [], dripLog: [] };
+  return {
+    addressCooldowns: Object.create(null),
+    ipCooldowns: Object.create(null),
+    recentDrips: [],
+    dripLog: [],
+  };
 }
 
 const state = loadState();
@@ -111,9 +144,24 @@ function hasLeadingZeroBits(buf, bits) {
 
 function verifyPowChallenge(challenge, difficulty, expiresAt, sig, nonce) {
   if (config.powDifficulty === 0) return { ok: true };
-  if (!challenge || !sig || nonce === undefined || nonce === null) {
+  if (
+    typeof challenge !== 'string' ||
+    typeof sig !== 'string' ||
+    nonce === undefined ||
+    nonce === null
+  ) {
     return { ok: false, error: 'Missing PoW challenge solution' };
   }
+  if (!/^[0-9a-f]{32}$/.test(challenge) || !/^[0-9a-f]{64}$/.test(sig)) {
+    return { ok: false, error: 'Malformed PoW challenge parameters' };
+  }
+  const validNonce =
+    (typeof nonce === 'number' && Number.isSafeInteger(nonce) && nonce >= 0) ||
+    (typeof nonce === 'string' && /^\d{1,20}$/.test(nonce));
+  if (!validNonce) {
+    return { ok: false, error: 'Invalid PoW nonce' };
+  }
+
   const now = Date.now();
   for (const [c, exp] of usedChallenges.entries()) {
     if (exp < now) usedChallenges.delete(c);
@@ -121,14 +169,19 @@ function verifyPowChallenge(challenge, difficulty, expiresAt, sig, nonce) {
   if (usedChallenges.has(challenge)) {
     return { ok: false, error: 'Challenge already used; please request a new one' };
   }
-  if (typeof expiresAt !== 'number' || expiresAt < now) {
+  if (
+    typeof expiresAt !== 'number' ||
+    !Number.isFinite(expiresAt) ||
+    expiresAt < now ||
+    expiresAt > now + 300_000
+  ) {
     return { ok: false, error: 'PoW challenge expired; please try again' };
   }
-  if (difficulty !== config.powDifficulty) {
+  if (typeof difficulty !== 'number' || difficulty !== config.powDifficulty) {
     return { ok: false, error: 'Invalid PoW difficulty' };
   }
   const expectedSig = signChallenge(challenge, difficulty, expiresAt);
-  const sigBuf = Buffer.from(String(sig), 'hex');
+  const sigBuf = Buffer.from(sig, 'hex');
   const expBuf = Buffer.from(expectedSig, 'hex');
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return { ok: false, error: 'Invalid PoW challenge signature' };
@@ -136,6 +189,10 @@ function verifyPowChallenge(challenge, difficulty, expiresAt, sig, nonce) {
   const hash = crypto.createHash('sha256').update(`${challenge}:${nonce}`).digest();
   if (!hasLeadingZeroBits(hash, difficulty)) {
     return { ok: false, error: 'PoW solution does not meet difficulty target' };
+  }
+  if (usedChallenges.size >= 10_000) {
+    const oldest = usedChallenges.keys().next().value;
+    if (oldest !== undefined) usedChallenges.delete(oldest);
   }
   usedChallenges.set(challenge, expiresAt);
   return { ok: true };
@@ -165,63 +222,114 @@ async function getFaucetStatus(force = false) {
   return cachedStatus;
 }
 
+function normalizeIp(raw) {
+  if (typeof raw !== 'string') return '';
+  let candidate = raw.trim();
+  if (!candidate || candidate.length > 64) return '';
+  // Strip optional zone index on link-local IPv6 (e.g. fe80::1%eth0)
+  const pct = candidate.indexOf('%');
+  if (pct !== -1) candidate = candidate.slice(0, pct);
+  if (/^::ffff:/i.test(candidate)) {
+    const v4 = candidate.slice(7);
+    if (net.isIP(v4) === 4) return v4;
+  }
+  return net.isIP(candidate) !== 0 ? candidate.toLowerCase() : '';
+}
+
 function getClientIp(req) {
-  let ip = req.socket.remoteAddress || 'unknown';
+  let ip = normalizeIp(req.socket.remoteAddress || '');
   if (config.trustProxy) {
-    // Use the right-most entry: the one appended by our own reverse proxy.
+    // Use the right-most valid IP entry: the one appended by our own reverse proxy.
     // Left-most entries are client-controlled and trivially spoofable.
     const xff = req.headers['x-forwarded-for'];
-    if (typeof xff === 'string' && xff.trim()) {
+    if (typeof xff === 'string' && xff.length <= 512 && xff.trim()) {
       const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
-      if (parts.length) ip = parts[parts.length - 1];
+      if (parts.length) {
+        const forwardedIp = normalizeIp(parts[parts.length - 1]);
+        if (forwardedIp) ip = forwardedIp;
+      }
     }
   }
-  return ipRateKey(ip);
+  return ipRateKey(ip || 'unknown');
 }
 
 // Group IPv6 clients by /64 so address rotation within a prefix doesn't bypass cooldowns.
 function ipRateKey(ip) {
-  if (ip.startsWith('::ffff:')) return ip.slice(7);
-  if (!ip.includes(':')) return ip;
-  let [head, tail = ''] = ip.split('::');
+  if (net.isIP(ip) !== 6) return ip;
+  const [head, tail = ''] = ip.split('::');
   const h = head ? head.split(':') : [];
   const t = tail ? tail.split(':') : [];
-  const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  // Handle IPv4-embedded IPv6 tail like 64:ff9b::192.0.2.1 (counts as 2 16-bit groups)
+  const lastGroup = t[t.length - 1] || h[h.length - 1] || '';
+  const extraV4Groups = lastGroup.includes('.') ? 1 : 0;
+  const fillCount = Math.max(0, 8 - h.length - t.length - extraV4Groups);
+  const full = [...h, ...Array(fillCount).fill('0'), ...t];
   return `${full.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
 }
 
 let pendingSends = 0;
 
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
 function readJsonBody(req, maxBytes = 16_384) {
   return new Promise((resolve, reject) => {
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      req.resume();
+      reject(new HttpError(415, 'Content-Type must be application/json'));
+      return;
+    }
+
     let size = 0;
+    let done = false;
     const chunks = [];
     req.on('data', (chunk) => {
+      if (done) return;
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error('Request body too large'));
-        req.destroy();
+        done = true;
+        req.pause();
+        reject(new HttpError(413, 'Request body too large'));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (done) return;
+      done = true;
       try {
         const raw = Buffer.concat(chunks).toString('utf8');
-        resolve(raw ? JSON.parse(raw) : {});
+        const parsed = raw ? JSON.parse(raw) : {};
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          reject(new HttpError(400, 'JSON body must be an object'));
+          return;
+        }
+        resolve(parsed);
       } catch {
-        reject(new Error('Invalid JSON body'));
+        reject(new HttpError(400, 'Invalid JSON body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (!done) {
+        done = true;
+        reject(err);
+      }
+    });
   });
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -235,22 +343,98 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
 };
 
-function serveStatic(res, filePath) {
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+function serveStatic(req, res, candidatePath, allowedRoot, exactFile = false) {
+  let realPath;
+  try {
+    realPath = fs.realpathSync(candidatePath);
+  } catch {
+    res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
   }
-  const ext = path.extname(filePath);
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
-  fs.createReadStream(filePath).pipe(res);
+
+  const withinAllowed = exactFile
+    ? realPath === allowedRoot
+    : realPath.startsWith(allowedRoot + path.sep);
+  if (!withinAllowed) {
+    res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
+    return;
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(realPath);
+  } catch {
+    res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+
+  if (!stat.isFile()) {
+    res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not found');
+    return;
+  }
+
+  const ext = path.extname(realPath).toLowerCase();
+  const headers = {
+    ...SECURITY_HEADERS,
+    'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
+  };
+  if (ext === '.html') {
+    headers['Content-Security-Policy'] = HTML_CSP;
+  }
+  res.writeHead(200, headers);
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  pipeline(fs.createReadStream(realPath), res, (err) => {
+    if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+      console.error('[faucet] static stream error', err);
+      if (!res.headersSent) {
+        res.writeHead(500, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+      }
+      res.destroy();
+    }
+  });
+}
+
+function parseSafePathname(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('/')) {
+    throw new HttpError(400, 'Malformed request URI');
+  }
+  if (rawUrl.length > 2048) {
+    throw new HttpError(414, 'Request URI too long');
+  }
+  // Reject scheme-relative (`//host/...`) and backslash prefixes (`/\...`)
+  if (rawUrl.startsWith('//') || rawUrl.startsWith('/\\')) {
+    throw new HttpError(400, 'Malformed request URI');
+  }
+
+  let pathname;
+  try {
+    pathname = new URL(rawUrl, 'http://localhost').pathname;
+    pathname = decodeURIComponent(pathname);
+  } catch {
+    throw new HttpError(400, 'Malformed request URI');
+  }
+
+  if (pathname.includes('\0') || pathname.includes('\\')) {
+    throw new HttpError(400, 'Malformed request URI');
+  }
+  return pathname;
 }
 
 const server = http.createServer(async (req, res) => {
   try {
-    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    const pathname = parseSafePathname(req.url || '/');
 
-    if (req.method === 'GET' && pathname === '/api/status') {
+    const isReadMethod = req.method === 'GET' || req.method === 'HEAD';
+
+    if (isReadMethod && pathname === '/api/status') {
       const status = await getFaucetStatus();
       return sendJson(res, 200, status);
     }
@@ -347,27 +531,48 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    if (req.method === 'GET' && pathname === '/bech32m.mjs') {
-      return serveStatic(res, path.join(__dirname, 'lib', 'bech32m.mjs'));
+    if (isReadMethod && pathname === '/bech32m.mjs') {
+      return serveStatic(req, res, BECH32M_FILE, BECH32M_FILE, true);
     }
 
-    if (req.method === 'GET') {
-      const rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+    if (isReadMethod) {
+      const segments = pathname.split('/').filter(Boolean);
+      if (segments.some((seg) => seg.startsWith('.'))) {
+        res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Not found');
+      }
+      const rel = segments.length === 0 ? 'index.html' : segments.join(path.sep);
       const resolved = path.resolve(PUBLIC_DIR, rel);
-      if (!resolved.startsWith(PUBLIC_DIR + path.sep) && resolved !== PUBLIC_DIR) {
-        res.writeHead(403);
+      if (!resolved.startsWith(PUBLIC_DIR + path.sep)) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         return res.end('Forbidden');
       }
-      return serveStatic(res, resolved);
+      return serveStatic(req, res, resolved, PUBLIC_DIR, false);
     }
 
     sendJson(res, 405, { ok: false, error: 'Method not allowed' });
   } catch (err) {
+    if (err instanceof HttpError) {
+      const closeConn = err.status === 413;
+      sendJson(
+        res,
+        err.status,
+        { ok: false, error: err.message },
+        closeConn ? { Connection: 'close' } : {},
+      );
+      if (closeConn) {
+        res.once('finish', () => req.destroy());
+      }
+      return;
+    }
     console.error('[faucet]', err);
-    const clientError = /^(Request body too large|Invalid JSON body)$/.test(err?.message) ? err.message : 'Internal server error';
-    sendJson(res, 500, { ok: false, error: clientError });
+    sendJson(res, 500, { ok: false, error: 'Internal server error' });
   }
 });
+
+server.headersTimeout = 10_000;
+server.requestTimeout = 15_000;
+server.keepAliveTimeout = 5_000;
 
 server.listen(config.port, config.host, () => {
   console.log(
